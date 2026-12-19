@@ -1,0 +1,218 @@
+name: Contextos de GitHub Actions
+
+# Disparadores:
+#  - push a main: ejecucion automatica.
+#  - workflow_dispatch: ejecucion manual desde la pestana Actions con tres
+#    entradas (inputs) que cambian el comportamiento de los jobs (R1).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      entorno:
+        description: "Entorno de destino del despliegue simulado"
+        type: choice
+        options: [desarrollo, produccion]
+        default: desarrollo
+      nivel:
+        description: "basico = solo Linux; completo = Linux, Windows y macOS"
+        type: choice
+        options: [basico, completo]
+        default: basico
+      mensaje:
+        description: "Texto libre que se anade al resumen de la ejecucion"
+        type: string
+        default: "ejecucion de prueba"
+
+# El token automatico solo necesita leer el repositorio.
+permissions:
+  contents: read
+
+# Contextos env y vars: NOMBRE_PROYECTO es una variable del repositorio
+# (Settings > Secrets and variables > Actions > Variables). Si no existe,
+# se usa un valor por defecto para que el workflow no falle.
+env:
+  PRACTICA: P10
+  PROYECTO: ${{ vars.NOMBRE_PROYECTO || 'sin-definir' }}
+
+jobs:
+  # ------------------------------------------------------------------
+  # Job 1: diagnostico seguro (R3) y decision segun el evento (R2)
+  # ------------------------------------------------------------------
+  diagnostico:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      modo: ${{ steps.decidir.outputs.modo }}
+      entorno: ${{ steps.decidir.outputs.entorno }}
+    steps:
+      # R3: solo se imprimen campos no sensibles. Los valores de los contextos
+      # se pasan como variables de entorno y no se escriben dentro del script,
+      # para que un texto con comillas o comandos no se ejecute.
+      # No se imprimen: secrets.*, github.token, toJSON(github),
+      # github.event (contiene correos y datos del autor) ni el entorno completo.
+      - name: Diagnostico seguro (solo campos no sensibles)
+        env:
+          EVENTO: ${{ github.event_name }}
+          REPOSITORIO: ${{ github.repository }}
+          REFERENCIA: ${{ github.ref }}
+          COMMIT: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          WORKFLOW: ${{ github.workflow }}
+          EJECUCION: ${{ github.run_id }}
+          NUMERO: ${{ github.run_number }}
+          INTENTO: ${{ github.run_attempt }}
+          SO: ${{ runner.os }}
+          ARQ: ${{ runner.arch }}
+          ESTADO_JOB: ${{ job.status }}
+          # Solo se comprueba si el token existe; su valor nunca se imprime
+          HAY_TOKEN: ${{ secrets.GITHUB_TOKEN != '' }}
+        run: |
+          echo "practica / proyecto : ${{ env.PRACTICA }} / $PROYECTO"
+          echo "evento              : $EVENTO"
+          echo "repositorio         : $REPOSITORIO"
+          echo "referencia          : $REFERENCIA"
+          echo "commit (corto)      : ${COMMIT:0:7}"
+          echo "actor               : $ACTOR"
+          echo "workflow            : $WORKFLOW"
+          echo "ejecucion           : id $EJECUCION, numero $NUMERO, intento $INTENTO"
+          echo "runner              : $SO / $ARQ"
+          echo "estado del job      : $ESTADO_JOB"
+          echo "token disponible    : $HAY_TOKEN (el valor no se imprime)"
+
+      # R2: decision segun github.event_name
+      - name: Decidir el modo segun el evento
+        id: decidir
+        env:
+          EVENTO: ${{ github.event_name }}
+          ENTORNO: ${{ inputs.entorno }}
+        run: |
+          if [ "$EVENTO" = "workflow_dispatch" ]; then
+            MODO=manual
+          else
+            # En un push no hay inputs: se fija el entorno de desarrollo
+            MODO=automatico
+            ENTORNO=desarrollo
+          fi
+          echo "modo=$MODO" >> "$GITHUB_OUTPUT"
+          echo "entorno=$ENTORNO" >> "$GITHUB_OUTPUT"
+          echo "Modo: $MODO / entorno: $ENTORNO"
+
+      - name: Resumen de la ejecucion
+        env:
+          EVENTO: ${{ github.event_name }}
+          NIVEL: ${{ inputs.nivel || 'no aplica (push)' }}
+          MODO: ${{ steps.decidir.outputs.modo }}
+          ENTORNO: ${{ steps.decidir.outputs.entorno }}
+        run: |
+          {
+            echo "## Diagnostico de la ejecucion"
+            echo ""
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Evento | $EVENTO |"
+            echo "| Modo | $MODO |"
+            echo "| Entorno | $ENTORNO |"
+            echo "| Nivel de la matriz | $NIVEL |"
+            echo "| Proyecto (vars) | $PROYECTO |"
+            echo "| Runner | ${{ runner.os }} / ${{ runner.arch }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------------
+  # Job 2: matriz de sistemas operativos (contextos matrix, strategy,
+  # runner, steps y needs). El input nivel decide cuantos sistemas hay.
+  # ------------------------------------------------------------------
+  matriz:
+    needs: diagnostico
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # push -> Linux y Windows; basico -> Linux; completo -> los tres
+        os: ${{ fromJSON(inputs.nivel == 'completo' && '["ubuntu-24.04","windows-2025","macos-15"]' || (inputs.nivel == 'basico' && '["ubuntu-24.04"]' || '["ubuntu-24.04","windows-2025"]')) }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Datos de la matriz y del runner
+        env:
+          MATRIZ_OS: ${{ matrix.os }}
+          SO: ${{ runner.os }}
+          ARQ: ${{ runner.arch }}
+          INDICE: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+          FAIL_FAST: ${{ strategy.fail-fast }}
+          MODO: ${{ needs.diagnostico.outputs.modo }}
+        run: |
+          echo "matrix.os           : $MATRIZ_OS"
+          echo "runner.os / arch    : $SO / $ARQ"
+          echo "strategy            : job $((INDICE + 1)) de $TOTAL, fail-fast=$FAIL_FAST"
+          echo "modo (needs)        : $MODO"
+
+      # R2: pasos condicionados por runner.os
+      - name: Solo en Linux
+        if: runner.os == 'Linux'
+        run: echo "Paso exclusivo de Linux. Nucleo $(uname -r)"
+
+      - name: Solo en Windows
+        if: runner.os == 'Windows'
+        run: echo "Paso exclusivo de Windows. Shell bash de Git for Windows $(bash --version | head -1 | cut -d' ' -f4)"
+
+      - name: Solo en macOS
+        if: runner.os == 'macOS'
+        run: echo "Paso exclusivo de macOS. Version $(sw_vers -productVersion)"
+
+      - name: Escribir un fichero en el directorio temporal del runner
+        id: temporal
+        run: |
+          echo "Generado en ${{ matrix.os }}" > "$RUNNER_TEMP/marca.txt"
+          echo "bytes=$(wc -c < "$RUNNER_TEMP/marca.txt" | tr -d ' ')" >> "$GITHUB_OUTPUT"
+
+      # Contexto steps: conclusion y salida del paso anterior
+      - name: Comprobar el paso anterior
+        if: steps.temporal.conclusion == 'success'
+        run: echo "El paso temporal termino con exito y escribio ${{ steps.temporal.outputs.bytes }} bytes"
+
+  # ------------------------------------------------------------------
+  # Job 3: despliegue simulado. Solo en ejecuciones manuales (R2) y con
+  # un comportamiento distinto segun el input entorno (R1).
+  # ------------------------------------------------------------------
+  despliegue:
+    needs: [diagnostico, matriz]
+    if: needs.diagnostico.outputs.modo == 'manual'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      ENTORNO: ${{ needs.diagnostico.outputs.entorno }}
+    steps:
+      - name: Despliegue simulado en desarrollo
+        if: env.ENTORNO == 'desarrollo'
+        run: echo "Desarrollo -> despliegue directo, sin comprobaciones previas"
+
+      - name: Comprobacion previa de produccion
+        if: env.ENTORNO == 'produccion'
+        run: |
+          echo "Produccion: la ejecucion debe partir de la rama main"
+          test "$GITHUB_REF" = "refs/heads/main"
+          echo "Comprobacion superada: $GITHUB_REF"
+
+      - name: Despliegue simulado en produccion
+        if: env.ENTORNO == 'produccion'
+        run: echo "Produccion -> despliegue simulado del commit ${GITHUB_SHA:0:7}"
+
+      - name: Anadir el resultado al resumen
+        env:
+          MENSAJE: ${{ inputs.mensaje }}
+          RESULTADO_MATRIZ: ${{ needs.matriz.result }}
+        run: |
+          {
+            echo "## Despliegue simulado"
+            echo ""
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Entorno | $ENTORNO |"
+            echo "| Resultado de la matriz (needs) | $RESULTADO_MATRIZ |"
+            echo "| Mensaje (input) | $MENSAJE |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Entorno $ENTORNO, matriz: $RESULTADO_MATRIZ, mensaje: $MENSAJE"
